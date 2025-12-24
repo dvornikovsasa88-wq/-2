@@ -1,0 +1,243 @@
+import asyncio
+import feedparser
+import json
+import os
+import re
+import uuid
+from html import escape
+from datetime import datetime, time, timedelta
+
+from aiogram import Bot, Dispatcher, types
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.utils import executor
+
+# =========================
+# 🔧 НАЛАШТУВАННЯ
+# =========================
+
+BOT_TOKEN = "8579347286:AAFXQLPrLRfjKg9tqF-Z4iGF0WpTQgLyx-c"
+CHANNEL_ID = "@htt_you"
+MODERATOR_ID = 5714655532
+HISTORY_FILE = "posted.json"
+
+# =========================
+# 🎮 РАНКОВИЙ ПОСТ
+# =========================
+
+MORNING_POST_TIME = (8, 0)  # 08:00 (час сервера)
+MORNING_POST_TEXT = (
+    "🎮 Доброго ранку, геймери!\n\n"
+    "Сьогодні у нас:\n"
+    "📰 свіжі ігрові новини\n"
+    "🎬 анонси та трейлери\n"
+    "🕹 релізи й оновлення\n"
+    "💸 знижки та безкоштовні ігри\n\n"
+    "PC | PlayStation | Xbox | Mobile 🚀"
+)
+
+# =========================
+# 📰 RSS-ДЖЕРЕЛА (10+)
+# =========================
+
+RSS_FEEDS = {
+    "IGN": "https://feeds.ign.com/ign/all",
+    "GameSpot": "https://www.gamespot.com/feeds/news/",
+    "Polygon": "https://www.polygon.com/rss/index.xml",
+    "Kotaku": "https://kotaku.com/rss",
+    "Gematsu": "https://www.gematsu.com/feed",
+    "VG247": "https://www.vg247.com/feed",
+    "PC Gamer": "https://www.pcgamer.com/rss/",
+    "Rock Paper Shotgun": "https://www.rockpapershotgun.com/feed",
+    "PlayStation Blog": "https://blog.playstation.com/feed/",
+    "Xbox Wire": "https://news.xbox.com/en-us/feed/"
+}
+
+MAX_POSTS_PER_CYCLE = 1
+
+# =========================
+
+bot = Bot(token=BOT_TOKEN, parse_mode="HTML")
+dp = Dispatcher(bot)
+
+pending_posts = {}
+
+# =========================
+# 📦 HISTORY
+# =========================
+
+def load_history():
+    if os.path.exists(HISTORY_FILE):
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            return set(json.load(f))
+    return set()
+
+def save_history(history: set):
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(list(history), f, ensure_ascii=False, indent=2)
+
+posted_links = load_history()
+
+# =========================
+# 🧠 RSS
+# =========================
+
+def clean_html(text: str) -> str:
+    text = re.sub("<.*?>", "", text)
+    return escape(text)
+
+def get_news():
+    news = []
+
+    for source, url in RSS_FEEDS.items():
+        feed = feedparser.parse(url)
+
+        for entry in feed.entries[:5]:
+            link = entry.get("link")
+            if not link or link in posted_links:
+                continue
+
+            title = escape(entry.get("title", ""))
+            summary = clean_html(entry.get("summary", ""))
+
+            text = (
+                f"🎮 <b>{title}</b>\n\n"
+                f"{summary}\n\n"
+                f"🕹 <i>PC | PlayStation | Xbox | Mobile</i>\n"
+                f"📢 <a href='https://t.me/htt_you'>Підписатися на ігровий канал</a>"
+            )
+
+            image = None
+            if "media_content" in entry:
+                image = entry.media_content[0].get("url")
+
+            post_id = str(uuid.uuid4())
+
+            news.append({
+                "id": post_id,
+                "link": link,
+                "text": text,
+                "image": image
+            })
+
+            if len(news) >= MAX_POSTS_PER_CYCLE:
+                return news
+
+    return news
+
+# =========================
+# ⌨️ КНОПКИ
+# =========================
+
+def get_keyboard(post_id: str):
+    kb = InlineKeyboardMarkup()
+    kb.add(
+        InlineKeyboardButton("✅ Опублікувати", callback_data=f"publish:{post_id}"),
+        InlineKeyboardButton("❌ Відхилити", callback_data=f"reject:{post_id}")
+    )
+    return kb
+
+# =========================
+# 📢 CALLBACKS
+# =========================
+
+@dp.callback_query_handler(lambda c: c.data.startswith("publish:"))
+async def publish(call: types.CallbackQuery):
+    post_id = call.data.split(":")[1]
+    post = pending_posts.get(post_id)
+
+    if not post:
+        await call.answer("❌ Пост не знайдено", show_alert=True)
+        return
+
+    try:
+        if post["image"]:
+            await bot.send_photo(
+                CHANNEL_ID,
+                photo=post["image"],
+                caption=post["text"]
+            )
+        else:
+            await bot.send_message(
+                CHANNEL_ID,
+                post["text"]
+            )
+
+        posted_links.add(post["link"])
+        save_history(posted_links)
+        pending_posts.pop(post_id, None)
+
+        await call.answer("✅ Опубліковано")
+
+    except Exception as e:
+        print("PUBLISH ERROR:", e)
+        await call.answer("❌ Помилка", show_alert=True)
+
+@dp.callback_query_handler(lambda c: c.data.startswith("reject:"))
+async def reject(call: types.CallbackQuery):
+    post_id = call.data.split(":")[1]
+    pending_posts.pop(post_id, None)
+    await call.answer("❌ Відхилено")
+
+# =========================
+# 🔁 RSS LOOP
+# =========================
+
+async def news_loop():
+    while True:
+        try:
+            for item in get_news():
+                pending_posts[item["id"]] = item
+
+                if item["image"]:
+                    await bot.send_photo(
+                        MODERATOR_ID,
+                        photo=item["image"],
+                        caption=item["text"],
+                        reply_markup=get_keyboard(item["id"])
+                    )
+                else:
+                    await bot.send_message(
+                        MODERATOR_ID,
+                        item["text"],
+                        reply_markup=get_keyboard(item["id"])
+                    )
+        except Exception as e:
+            print("RSS LOOP ERROR:", e)
+
+        await asyncio.sleep(10)
+
+# =========================
+# ☀️ РАНКОВИЙ АВТОПОСТ
+# =========================
+
+async def morning_autopost_loop():
+    while True:
+        now = datetime.now()
+        target = datetime.combine(
+            now.date(),
+            time(MORNING_POST_TIME[0], MORNING_POST_TIME[1])
+        )
+
+        if now >= target:
+            target += timedelta(days=1)
+
+        await asyncio.sleep((target - now).total_seconds())
+
+        try:
+            await bot.send_message(CHANNEL_ID, MORNING_POST_TEXT)
+            print("Morning post sent")
+        except Exception as e:
+            print("MORNING POST ERROR:", e)
+
+        await asyncio.sleep(60)
+
+# =========================
+# 🚀 START
+# =========================
+
+async def on_startup(dp):
+    asyncio.create_task(news_loop())
+    asyncio.create_task(morning_autopost_loop())
+
+if __name__ == "__main__":
+    executor.start_polling(dp, on_startup=on_startup)
